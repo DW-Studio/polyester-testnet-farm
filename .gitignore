@@ -1,0 +1,16 @@
+# secrets / credentials — NEVER commit these
+key.txt
+*.key
+.env
+.env.*
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# logs / state
+*.log
+state.json

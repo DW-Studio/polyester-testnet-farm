@@ -1,0 +1,3 @@
+Private key:<your 64 hex characters here>
+Public key:<your 64 hex characters here>
+key ID:ak_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx

@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+title Polyester Testnet Volume Farmer
+cd /d "%~dp0"
+REM adjust the python path below to your venv or system python
+py -3 polyester_trader.py
+echo.
+echo === stopped. press any key to close ===
+pause >nul
