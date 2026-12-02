@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""
-Polyester 空投导向策略（不是追求盈利，而是「单位成本换最多合规交易量」）
+"""Polyester testnet farm v2 — 每日领取 + 匀速刷量 + 库存回收
 
-实测依据（2026-12-01）：
-  * taker 0.135% / maker 0.08%，全交易对一致
-  * USDC-USDT 价差 0.1 bps，盘口深度 ~1.2万/1.8万
-  * 实测 150 回转 = 交易量 300，成本 0.4069 USDT → 13.56 bps/量
-  * 结论：成本由手续费主导，与交易对无关；价差影响很小
+设计依据（2026-12-02 实测）
+  * taker 0.135%(VIP1) / maker 0.08%；VIP 由 30 天成交量或 30 天平均权益决定
+  * 每日 paper reward ≈ $500（4 个资产各 ~$125），UTC 每天一次
+  * 实测：主流对 13.56 bps/成交量；山寨对再加 ~5 bps 价差
+  * 空投份额没有官方公式，但 Checkpoint 卡片记录：成交量 / 权益 / 最高 VIP /
+    交易对广度 / 活跃天数 / 订单类型与工具使用
 
-策略：
-  1) 主仓：USDC-USDT 大额真实回转（成本最低、无方向性风险、永远是 1:1）
-  2) 广度：每轮轮换若干其他交易对做小额回转，覆盖尽可能多的 symbol
-     —— 多数空投按「独立交易对数量 / 活跃天数 / 交易笔数」加分，不只是纯量
-  3) 库存守护：只用可用余额的一部分，留足缓冲保证每条腿都能成交
-     避免出现「卖掉了却买不回来」的单边敞口
+因此最优解不是「一把梭」，而是：
+  1. 每天必须领取 reward —— 那是唯一的燃料来源（$500/天 ≈ 37 万美元免费成交量）
+  2. 把闲置山寨资产换成 USDT 当周转金（本身就是成交量）
+  3. 按 --daily-target 匀速刷 USDC-USDT（1:1，无方向风险，成本最低）
+  4. 小额轮换其余交易对，覆盖广度（广度贵 37%，所以金额小、频率低）
+
+用法
+  python polyester_airdrop.py                      # 常驻，按默认目标匀速跑
+  python polyester_airdrop.py --once               # 只跑一轮（含领取），用于验证
+  python polyester_airdrop.py --dry-run            # 只看不交易
 """
 import argparse
 import asyncio
 import random
 import sys
+import time
 from decimal import Decimal, ROUND_DOWN
 
 sys.path.insert(0, "/opt/farm/polyester")
@@ -27,36 +32,151 @@ import polyester_farm as pf
 from polyester import AsyncPolyester, POLYESTER_TESTNET_ENVIRONMENT
 
 MAIN_PAIR = "USDC-USDT"
+STABLES = ("USDC", "USDT")
 
 
 def log(*a):
     pf.log(*a)
 
 
-def qty_from_notional(notional: Decimal, price: Decimal, step: str, min_qty: Decimal) -> Decimal:
-    """按名义金额算数量，并按 stepSize 向下取整"""
-    if price <= 0:
-        return Decimal(0)
-    q = notional / price
-    s = Decimal(step)
-    q = (q / s).to_integral_value(ROUND_DOWN) * s
-    return q if q >= min_qty else Decimal(0)
+def to_e18(amt):
+    return amt
+
+
+async def prices_map(c):
+    try:
+        ov = await c.market_overview.list(limit=100)
+        return {m.symbol: m.last_price.as_decimal() for m in ov.markets if m.last_price}
+    except Exception as e:
+        log("  价格获取失败:", type(e).__name__, str(e)[:80])
+        return {}
+
+
+async def equity_usd(c, pairs):
+    """按最新价把全部余额折成 USD"""
+    bals = await pf.balances_map(c)
+    px = await prices_map(c)
+    total = Decimal(0)
+    for asset, amt in bals.items():
+        if asset in STABLES:
+            total += amt
+        else:
+            p = px.get(f"{asset}-USDT")
+            if p:
+                total += amt * p
+    return total, bals
+
+
+async def claim_if_available(c):
+    """每轮先尝试领取当天 paper reward（状态机自己判断是否可领）"""
+    await pf.claim_daily(c)
+
+
+async def dump_one_asset(c, pairs, px, min_usd=Decimal(25)):
+    """把一个闲置山寨资产市价卖成 USDT（顺带算成交量）"""
+    bals = await pf.balances_map(c)
+    cands = []
+    for asset, amt in bals.items():
+        if asset in STABLES or amt <= 0:
+            continue
+        p = px.get(f"{asset}-USDT")
+        if p and amt * p >= min_usd:
+            cands.append((amt * p, asset, amt, p))
+    if not cands:
+        return None
+    cands.sort(reverse=True)
+    _, asset, amt, p = cands[0]
+    pair = pairs.get(f"{asset}-USDT")
+    if not pair:
+        return None
+    step = Decimal(pair["stepSize"])
+    min_qty = Decimal(pair["minQtyBase"])
+    qty = (amt * Decimal("0.995") / step).to_integral_value(ROUND_DOWN) * step
+    if qty < min_qty:
+        return None
+    try:
+        res = await c.orders.create(symbol=f"{asset}-USDT", side="sell", order_type="market",
+                                    qty=str(qty), client_order_id=f"dump-{random.getrandbits(48):012x}")
+        notional = qty * p
+        log(f"  回收 {asset} qty={qty} ≈ ${notional:.0f} -> {getattr(res, 'status', res)}")
+        return notional
+    except Exception as e:
+        log(f"  回收 {asset} 失败 {type(e).__name__}: {str(e)[:120]}")
+        return None
+
+
+async def rt(c, sym, notional, pairs, dry=False):
+    """精确的双腿回转：两条腿都用同一个名义金额（报价币计价）。
+    返回 (status, 成交量估算)。"""
+    pair = pairs.get(sym)
+    if not pair:
+        return "bad pair", Decimal(0)
+    base, quote = pair["baseAsset"], pair["quoteAsset"]
+    step = Decimal(pair["stepSize"])
+    min_qty = Decimal(pair["minQtyBase"])
+    notional = Decimal(str(notional))
+    b0 = await pf.balances_map(c)
+    pxb = b0.get(base, Decimal(0))
+    pxq = b0.get(quote, Decimal(0))
+    ob0 = await c.orderbook.get(symbol=sym, depth=1)
+    if not ob0.bids or not ob0.asks:
+        return "empty book", Decimal(0)
+    ref = Decimal(str(ob0.bids[0].price.as_decimal()))
+    if pxb * ref >= notional:
+        first = "sell"
+    elif pxq >= notional:
+        first = "buy"
+    else:
+        return "no balance", Decimal(0)
+
+    vol = Decimal(0)
+    for i, side in enumerate((first, "buy" if first == "sell" else "sell")):
+        if i:
+            await asyncio.sleep(1.2)
+        ob = await c.orderbook.get(symbol=sym, depth=2)
+        if not ob.bids or not ob.asks:
+            return "empty book", vol
+        px = Decimal(str(ob.bids[0].price.as_decimal() if side == "sell" else ob.asks[0].price.as_decimal()))
+        qty = (notional / px / step).to_integral_value(ROUND_DOWN) * step
+        if i == 1:
+            avail = (await pf.balances_map(c)).get(base if side == "sell" else quote, Decimal(0))
+            cap = avail * Decimal("0.998") if side == "sell" else avail / px * Decimal("0.998")
+            qty = min(qty, (cap / step).to_integral_value(ROUND_DOWN) * step)
+        if qty < min_qty:
+            return "qty too small", vol
+        if dry:
+            log(f"  [DRY] market {side} {qty} {sym}")
+            vol += qty * px
+            continue
+        try:
+            res = await c.orders.create(symbol=sym, side=side, order_type="market",
+                                        qty=str(qty),
+                                        client_order_id=f"vol-{random.getrandbits(56):014x}")
+            log(f"  {side} {qty} {sym} -> {getattr(res, 'status', res)}")
+            vol += qty * px
+        except Exception as e:
+            log(f"  {side} {qty} {sym} ERR {type(e).__name__}: {str(e)[:120]}")
+            return "leg err", vol
+    return "ok", vol
 
 
 async def main():
-    ap = argparse.ArgumentParser(description="Polyester 空投导向策略")
-    ap.add_argument("--notional", type=float, default=150.0, help="主仓每腿名义金额(USDT)，默认 150")
-    ap.add_argument("--rounds", type=int, default=6, help="每轮跑几次，默认 6")
-    ap.add_argument("--interval", type=int, default=240, help="轮间隔秒数，默认 240")
-    ap.add_argument("--breadth", type=int, default=3, help="每轮额外覆盖几个交易对，0=关，默认 3")
-    ap.add_argument("--breadth-notional", type=float, default=25.0, help="广度对单腿名义金额，默认 25")
-    ap.add_argument("--no-main", action="store_true", help="只做广度，不做主仓")
-    ap.add_argument("--floor", type=float, default=20.0,
-                    help="USDC+USDT 低于此值就暂停等待补充（默认 20）")
+    ap = argparse.ArgumentParser(description="Polyester 空投导向策略 v2")
+    ap.add_argument("--daily-target", type=float, default=300000.0, help="固定目标日成交量(USD)")
+    ap.add_argument("--daily-budget", type=float, default=0.0,
+                    help="按手续费预算自动定目标：目标量 = 预算 / 实际taker费率（推荐，如 450）")
+    ap.add_argument("--notional", type=float, default=0.0, help="主仓每腿金额；0=自动取可用稳定币的 90%")
+    ap.add_argument("--max-notional", type=float, default=3000.0, help="自动金额上限，默认 3000")
+    ap.add_argument("--breadth", type=int, default=2, help="每次广度覆盖几个交易对，0=关")
+    ap.add_argument("--breadth-notional", type=float, default=60.0, help="广度单腿金额")
+    ap.add_argument("--breadth-every", type=int, default=2, help="每 N 次主仓做一次广度")
+    ap.add_argument("--claim-every", type=int, default=900, help="多少秒检查一次领取状态")
+    ap.add_argument("--dump-every", type=int, default=300, help="多少秒回收一个闲置资产，0=不回收")
+    ap.add_argument("--once", action="store_true", help="只跑一轮（含领取）后退出")
+    ap.add_argument("--dry-run", action="store_true", help="只看不交易")
     args = ap.parse_args()
 
-    kid = pf.KEY_ID or pf.load_creds()[0]
-    priv = pf.KEY or pf.load_creds()[1]
+    kid, priv = pf.KEY_ID or pf.load_creds()[0], pf.KEY or pf.load_creds()[1]
     if not (kid and priv):
         log("缺少 API 凭据")
         return 1
@@ -65,104 +185,136 @@ async def main():
                               api_key_id=kid, api_private_key=priv) as c:
         await c.wait_for_catalogs()
         v = await c.get_version()
-        log(f"connected: {v.environment} {v.release}")
+        log(f"connected: {v.environment} {v.release}  daily_target=${args.daily_target:.0f}")
 
         pairs = {p["symbol"]: p for p in pf.enabled_pairs(c)}
-        log(f"可用交易对 {len(pairs)} 个")
-
-        # 轮换池：排除主仓；每次进程启动打乱，保证长期能覆盖全部交易对
         rot = [s for s in pairs if s != MAIN_PAIR]
         random.shuffle(rot)
-        rot_idx = 0
-        total_vol = Decimal(0)
-        total_cost = Decimal(0)
+        log(f"可用交易对 {len(pairs)} 个")
 
-        for rnd in range(args.rounds):
-            log(f"===== 第 {rnd+1}/{args.rounds} 轮 =====")
+        next_claim = 0.0
+        next_dump = 0.0
+        next_fee = 0.0
+        fee_rate = 0.00135
+        target = args.daily_target
+        rt_count = 0
+        vol_total = Decimal(0)
+        dump_total = Decimal(0)
 
-            # ---------- 1) 主仓大额回转 ----------
-            if not args.no_main:
-                b0 = await pf.balances_map(c)
-                before = b0.get("USDC", Decimal(0)) + b0.get("USDT", Decimal(0))
-                q = b0.get("USDC", Decimal(0))
-                # 留 10% 缓冲，避免卖光买不回
-                size = min(Decimal(str(args.notional)), (q * Decimal("0.9")).quantize(Decimal("0.01")))
-                if size > 0:
-                    r = await pf.real_roundtrip(c, MAIN_PAIR, size, False)
-                    await asyncio.sleep(2.0)
-                    b1 = await pf.balances_map(c)
-                    after = b1.get("USDC", Decimal(0)) + b1.get("USDT", Decimal(0))
-                    vol = size * 2
-                    cost = before - after
-                    total_vol += vol
-                    total_cost += cost
-                    log(f"  主仓 {MAIN_PAIR} size={size} -> {r}  量≈{vol} 成本≈{cost:.4f}"
-                        f"  ({cost/vol*10000:.2f} bps)" if vol else f"  主仓失败 {r}")
+        while True:
+            now = time.time()
+
+            # ---------- 费率/目标（按预算自动换算成交量） ----------
+            if now >= next_fee:
+                if args.daily_budget:
+                    try:
+                        fr = await c.fees.get_spot_fee_rates()
+                        for item in fr.fee_rates:
+                            if item.symbol == MAIN_PAIR:
+                                fee_rate = float(item.taker_fee_rate_percent) / 100
+                                target = args.daily_budget / fee_rate
+                                log(f"费率 {fee_rate*100:.3f}% (VIP{item.vip_tier}) -> 目标量 ${target:,.0f}/天")
+                                break
+                    except Exception as e:
+                        log("  费率获取失败:", type(e).__name__, str(e)[:100])
+                        target = args.daily_target
+                next_fee = now + 3600
+
+            # ---------- 0) 每天领取 ----------
+            if now >= next_claim:
+                await claim_if_available(c)
+                next_claim = now + args.claim_every
+
+            # ---------- 1) 回收闲置资产 ----------
+            px = await prices_map(c)
+            if args.dump_every and now >= next_dump and not args.dry_run:
+                got = await dump_one_asset(c, pairs, px)
+                if got:
+                    dump_total += got
+                    vol_total += got
+                next_dump = now + args.dump_every
+
+            # ---------- 2) 主仓 ----------
+            b = await pf.balances_map(c)
+            stable = b.get("USDC", Decimal(0)) + b.get("USDT", Decimal(0))
+            if args.notional > 0:
+                size = Decimal(str(args.notional))
+            else:
+                size = min(stable * Decimal("0.9"), Decimal(str(args.max_notional)))
+                size = size.quantize(Decimal("0.01"))
+            if size <= 0:
+                log("  主仓跳过：稳定币不足，等回收/领取")
+                await asyncio.sleep(60)
+                continue
+
+            rt_vol = size * 2
+            if args.dry_run:
+                st, v = await rt(c, MAIN_PAIR, size, pairs, dry=True)
+                log(f"  [DRY] 主仓 {MAIN_PAIR} size={size} -> {st}")
+            else:
+                st, v = await rt(c, MAIN_PAIR, size, pairs)
+                if st == "ok":
+                    vol_total += v
                 else:
-                    log("  主仓跳过：USDC 不足")
+                    log(f"  主仓返回 {st}，稍后重试")
+            rt_count += 1
 
-            # ---------- 2) 广度轮换 ----------
-            if args.breadth > 0:
-                try:
-                    ov = await c.market_overview.list(limit=60)
-                    last = {m.symbol: m.last_price.as_decimal() for m in ov.markets if m.last_price}
-                except Exception as e:
-                    log("  价格获取失败:", type(e).__name__, str(e)[:80]); last = {}
-
+            # ---------- 3) 广度 ----------
+            if args.breadth > 0 and rt_count % max(1, args.breadth_every) == 0:
                 done = 0
                 tries = 0
                 while done < args.breadth and tries < len(rot):
-                    sym = rot[rot_idx % len(rot)]
-                    rot_idx += 1
+                    sym = rot.pop(0)
+                    rot.append(sym)
                     tries += 1
                     p = pairs.get(sym)
-                    px = last.get(sym)
-                    if not p or not px:
+                    if not p:
                         continue
-                    qty = qty_from_notional(Decimal(str(args.breadth_notional)), px,
-                                            p["stepSize"], Decimal(p["minQtyBase"]))
-                    if qty <= 0:
+                    qty_px = px.get(sym)
+                    if not qty_px:
                         continue
-                    bals = await pf.balances_map(c)
-                    need = qty * px
-                    have_q = bals.get(p["quoteAsset"], Decimal(0))
-                    have_b = bals.get(p["baseAsset"], Decimal(0))
-                    # 有 quote 就「先买后卖」，有 base 就「先卖后买」，两者都没有才跳过
-                    if have_q < need and have_b < qty:
-                        log(f"  广度 {sym} 跳过：{p['quoteAsset']}/{p['baseAsset']} 都不足")
+                    quote = p["quoteAsset"]
+                    notional = Decimal(str(args.breadth_notional))
+                    if b.get(quote, Decimal(0)) < notional:
                         continue
-                    r = await asyncio.sleep(1.2)  # 让上一笔结算
-                    del r
-                    res = await pf.real_roundtrip(c, sym, qty, False)
-                    log(f"  广度 {sym} qty={qty} -> {res}")
-                    if res == "ok":
-                        vol = qty * px * 2
-                        total_vol += vol
+                    step = Decimal(p["stepSize"])
+                    qty = (notional / qty_px / step).to_integral_value(ROUND_DOWN) * step
+                    if qty < Decimal(p["minQtyBase"]):
+                        continue
+                    if args.dry_run:
+                        log(f"  [DRY] 广度 {sym} ≈${notional}")
                         done += 1
+                    else:
+                        st, v = await rt(c, sym, notional, pairs)
+                        log(f"  广度 {sym} ≈${notional} -> {st}")
+                        if st == "ok":
+                            vol_total += v
+                            done += 1
 
-            log(f"  累计交易量 ≈ {total_vol:.0f}")
+            log(f"  RT#{rt_count} 本次成交量≈{float(vol_total):.0f} 累计成本≈{float(vol_total) * fee_rate:.2f}")
 
-            # 余额守护：见底就暂停，等每天补给的纸钱到账后自动继续（不空转报错）
-            try:
-                bb = await pf.balances_map(c)
-                avail = bb.get("USDC", Decimal(0)) + bb.get("USDT", Decimal(0))
-                floor = Decimal(str(args.floor))
-                if avail < floor:
-                    log(f"  ⏸ 余额见底（USDC+USDT={avail:.2f} < {floor}），暂停刷量，每 10 分钟查一次")
-                    while True:
-                        await asyncio.sleep(600)
-                        bb2 = await pf.balances_map(c)
-                        a2 = bb2.get("USDC", Decimal(0)) + bb2.get("USDT", Decimal(0))
-                        if a2 >= floor:
-                            log(f"  ▶ 余额已恢复 {a2:.2f}，继续")
-                            break
-            except Exception as e:  # noqa: BLE001
-                log("  余额检查失败:", type(e).__name__, str(e)[:80])
+            if args.once:
+                break
 
-            if rnd + 1 < args.rounds:
-                await asyncio.sleep(args.interval)
+            # ---------- 4) 匀速控制：分片等待，期间照常领取/回收 ----------
+            need_per_day = max(1.0, target / float(rt_vol))
+            sleep_s = max(45.0, 86400.0 / need_per_day - 12.0)
+            log(f"  下次主仓 {sleep_s:.0f}s 后（目标 ${target:,.0f}/天，每轮 {float(rt_vol):.0f}，费率 {fee_rate*100:.3f}%）")
+            deadline = time.time() + sleep_s
+            while time.time() < deadline:
+                await asyncio.sleep(min(30.0, max(1.0, deadline - time.time())))
+                t = time.time()
+                if t >= next_claim:
+                    await claim_if_available(c)
+                    next_claim = t + args.claim_every
+                if args.dump_every and t >= next_dump and not args.dry_run:
+                    got = await dump_one_asset(c, pairs, await prices_map(c))
+                    if got:
+                        dump_total += got
+                        vol_total += got
+                    next_dump = t + args.dump_every
 
-        log(f"DONE. 总交易量 ≈ {total_vol:.0f}，总成本 ≈ {total_cost:.4f}")
+        log(f"DONE. 成交量≈{vol_total:.0f} 回收≈{dump_total:.0f}")
     return 0
 
 

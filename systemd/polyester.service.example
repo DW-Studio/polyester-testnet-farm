@@ -1,0 +1,42 @@
+[Unit]
+Description=Polyester testnet farm (coexists with a co-located proxy; never touches it)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=farmer
+WorkingDirectory=/opt/farm/polyester
+
+# 只清掉本进程自己的 proxy 环境变量，不影响同机代理服务
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+Environment=PYTHONUNBUFFERED=1
+
+# POLYESTER_API_KEY_ID / POLYESTER_API_PRIVATE_KEY 写在这里，权限 600
+EnvironmentFile=/opt/farm/polyester/farm.env
+
+ExecStart=/opt/farm/venv/bin/python -u /opt/farm/polyester/polyester_airdrop.py --daily-budget 500 --breadth 2 --breadth-notional 60 --breadth-every 2 --claim-every 900 --dump-every 300
+
+Restart=always
+RestartSec=30
+
+# 资源上限：1 核小机器上与代理共存，绝不抢 CPU/内存
+MemoryMax=200M
+MemoryHigh=150M
+CPUQuota=20%
+Nice=15
+IOSchedulingClass=idle
+TasksMax=96
+OOMScoreAdjust=800
+
+StandardOutput=append:/opt/farm/polyester/farm.log
+StandardError=append:/opt/farm/polyester/farm.log
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/farm/polyester
+
+[Install]
+WantedBy=multi-user.target
