@@ -195,7 +195,7 @@ v1 真正跑上机器后暴露了三个问题，全部有实测证据：
 
 | 模块 | 做法 |
 |---|---|
-| **自动领取** | 每 `--claim-every` 秒查一次 claim 状态机，只在 `CLAIM_AVAILABLE` 时领取，并记录返回的奖励 |
+| **自动领取** | 状态机 `claim_policy=UTC_DAILY`，按 **UTC 日重置**：每次查完直接算出「下一个 UTC 零点 + 60 秒」再查，一天只请求 1 次（不是 288 次）。`--claim-every` 已不参与调度，仅保留兼容 |
 | **预算驱动** | `目标量 = --daily-budget ÷ 实时 taker 费率`；每小时重读 `/v1/spot/fee-rates`，VIP 升级或费率下调后成交量自动变大、花费不变 |
 | **库存回收** | 每 `--dump-every` 秒把一个闲置资产市价卖成 USDT —— 这一笔既是成交量，也是周转金 |
 | **主仓** | USDC-USDT，两条腿同名义金额，按 `sleep = 86400 / (目标量 / (2×size))` 匀速；金额自动取稳定币余额的 90% |
@@ -205,9 +205,12 @@ v1 真正跑上机器后暴露了三个问题，全部有实测证据：
 
 ```bash
 # 生产配置：把纸钱全部榨成成交量
-python polyester_airdrop.py --daily-budget 500 --breadth 2 --breadth-notional 60 \
-  --breadth-every 2 --claim-every 900 --dump-every 300
+python polyester_airdrop.py --daily-budget 1200 --breadth 4 --breadth-notional 80 \
+  --breadth-every 1 --dump-every 120
 ```
+
+> 实测参考（2026-12，余额 ~3,400 USDT、日流入 ~400）：`--daily-budget 1200` → 目标量 $1,142,857/天、
+> 主仓每 442 秒一笔 6000。想跑得更久就调低预算：`800` ≈ 76 万/天，净消耗减半。
 
 | 参数 | 含义 |
 |---|---|
@@ -215,7 +218,7 @@ python polyester_airdrop.py --daily-budget 500 --breadth 2 --breadth-notional 60
 | `--daily-target` | 不用预算模式时，直接固定日成交量 |
 | `--notional` / `--max-notional` | 主仓单腿金额；0 = 自动取稳定币余额 90%，上限默认 3000 |
 | `--breadth` / `--breadth-notional` / `--breadth-every` | 广度对数量 / 单腿金额 / 每 N 次主仓做一次 |
-| `--claim-every` / `--dump-every` | 领取检查间隔 / 回收间隔（秒，0 = 不回收） |
+| `--claim-every` / `--dump-every` | 领取检查间隔（**已废弃**，实际按 UTC 零点调度）/ 回收间隔（秒，0 = 不回收） |
 | `--once` / `--dry-run` | 跑一轮就退出 / 只看不下单 |
 
 v1 的 `--rounds --interval --no-main --floor --pairs` 在 v2 里已删除（节奏由预算推算，不再手填轮数）。
