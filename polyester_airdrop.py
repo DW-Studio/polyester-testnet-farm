@@ -67,6 +67,15 @@ async def equity_usd(c, pairs):
     return total, bals
 
 
+def secs_to_utc_claim():
+    """每日领取按 UTC 日重置（claim_policy=UTC_DAILY），
+    所以下次尝试 = 下一个 UTC 零点 + 60s 缓冲，而不是固定轮询。"""
+    import datetime as _dt
+    now = _dt.datetime.now(_dt.timezone.utc)
+    nxt = (now + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return int((nxt - now).total_seconds()) + 60
+
+
 async def claim_if_available(c):
     """每轮先尝试领取当天 paper reward（状态机自己判断是否可领）"""
     await pf.claim_daily(c)
@@ -223,7 +232,10 @@ async def main():
             # ---------- 0) 每天领取 ----------
             if now >= next_claim:
                 await claim_if_available(c)
-                next_claim = now + args.claim_every
+                next_claim = now + secs_to_utc_claim()   # 下次 UTC 零点
+                import datetime as _dt2
+                _nxt = _dt2.datetime.now() + _dt2.timedelta(seconds=next_claim - now)
+                log(f"  下次检查领取：{_nxt:%m-%d %H:%M}（UTC 零点后）")
 
             # ---------- 1) 回收闲置资产 ----------
             px = await prices_map(c)
@@ -306,7 +318,7 @@ async def main():
                 t = time.time()
                 if t >= next_claim:
                     await claim_if_available(c)
-                    next_claim = t + args.claim_every
+                    next_claim = t + secs_to_utc_claim()     # 下次 UTC 零点
                 if args.dump_every and t >= next_dump and not args.dry_run:
                     got = await dump_one_asset(c, pairs, await prices_map(c))
                     if got:
