@@ -131,6 +131,11 @@ async def rt(c, sym, notional, pairs, dry=False):
     if not ob0.bids or not ob0.asks:
         return "empty book", Decimal(0)
     ref = Decimal(str(ob0.bids[0].price.as_decimal()))
+    # 防死锁：上一轮可能把钱卡在 base 里，两边单独都不到名义金额（如 USDT 2987 < 3000）
+    # 时不要直接放弃，改用较大那一边能承载的金额继续回转，顺便把 stuck 的 base 卖掉。
+    biggest = max(pxb * ref, pxq)
+    if biggest > 0:
+        notional = min(notional, (biggest * Decimal("0.95")).quantize(Decimal("0.01")))
     if pxb * ref >= notional:
         first = "sell"
     elif pxq >= notional:
