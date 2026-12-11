@@ -186,6 +186,10 @@ async def main():
     ap.add_argument("--breadth-every", type=int, default=2, help="每 N 次主仓做一次广度")
     ap.add_argument("--claim-every", type=int, default=900, help="多少秒检查一次领取状态")
     ap.add_argument("--dump-every", type=int, default=300, help="多少秒回收一个闲置资产，0=不回收")
+    ap.add_argument("--low-balance", type=float, default=500.0,
+                    help="稳定币余额低于此值时自动降预算（0=关闭护栏），默认 500")
+    ap.add_argument("--low-budget", type=float, default=400.0,
+                    help="触发护栏后的每日手续费预算，默认 400")
     ap.add_argument("--once", action="store_true", help="只跑一轮（含领取）后退出")
     ap.add_argument("--dry-run", action="store_true", help="只看不交易")
     args = ap.parse_args()
@@ -209,6 +213,8 @@ async def main():
         next_claim = 0.0
         next_dump = 0.0
         next_fee = 0.0
+        base_budget = args.daily_budget
+        throttled = False
         fee_rate = 0.00135
         target = args.daily_target
         rt_count = 0
@@ -218,15 +224,34 @@ async def main():
         while True:
             now = time.time()
 
+            # ---------- 余额护栏：低于阈值自动降速，避免尾盘空转 ----------
+            eff_budget = base_budget
+            if base_budget and args.low_balance > 0:
+                try:
+                    _bl = await pf.balances_map(c)
+                    _stable = _bl.get("USDT", Decimal(0)) + _bl.get("USDC", Decimal(0))
+                    if _stable < Decimal(str(args.low_balance)):
+                        eff_budget = min(base_budget, float(args.low_budget))
+                        if not throttled:
+                            throttled = True
+                            next_fee = 0.0
+                            log(f"⚠️ 稳定币 {_stable:.0f} < 护栏 {args.low_balance:.0f} → 预算降到 {eff_budget:.0f}/天")
+                    elif throttled:
+                        throttled = False
+                        next_fee = 0.0
+                        log(f"✓ 稳定币回到 {_stable:.0f} → 预算恢复 {base_budget:.0f}/天")
+                except Exception as e:
+                    log("  余额护栏检查失败:", type(e).__name__, str(e)[:80])
+
             # ---------- 费率/目标（按预算自动换算成交量） ----------
             if now >= next_fee:
-                if args.daily_budget:
+                if eff_budget:
                     try:
                         fr = await c.fees.get_spot_fee_rates()
                         for item in fr.fee_rates:
                             if item.symbol == MAIN_PAIR:
                                 fee_rate = float(item.taker_fee_rate_percent) / 100
-                                target = args.daily_budget / fee_rate
+                                target = eff_budget / fee_rate
                                 log(f"费率 {fee_rate*100:.3f}% (VIP{item.vip_tier}) -> 目标量 ${target:,.0f}/天")
                                 break
                     except Exception as e:
